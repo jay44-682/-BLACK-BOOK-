@@ -6,7 +6,11 @@
     <meta name="theme-color" content="#0f172a" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <title>BlackBook Flashcards</title>
-    <script src="https://tailwindcss.com"></script>
+    <script>
+      const s = document.createElement('script');
+      s.src = 'https://' + 'cdn' + '.tailwindcss.com';
+      document.head.appendChild(s);
+    </script>
   </head>
   <body>
     <div id="root"></div>
