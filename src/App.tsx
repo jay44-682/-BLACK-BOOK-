@@ -34,6 +34,9 @@ import {
   Palette,
   Type,
   LayoutGrid,
+  Cloud,
+  CloudOff,
+  RefreshCw,
 } from 'lucide-react';
 
 // ============================================================================
@@ -59,6 +62,7 @@ type QuizPaletteFilter = 'ALL' | 'WRONG' | 'SAVED';
 type CustomizableKey =
   | 'studyTimer'
   | 'zenButton'
+  | 'cloudSync'
   | 'categoryPill'
   | 'cardId'
   | 'audioIcon'
@@ -81,6 +85,7 @@ interface CustomizableMeta {
 const CUSTOMIZABLE_ELEMENTS: CustomizableMeta[] = [
   { key: 'studyTimer', label: '⏱️ Study Timer', group: 'Top Bar' },
   { key: 'zenButton', label: '⛶ Zen Button', group: 'Top Bar' },
+  { key: 'cloudSync', label: '☁️ Cloud Sync Badge', group: 'Top Bar' },
   { key: 'categoryPill', label: '🏷️ Category Pill', group: 'Flashcard' },
   { key: 'cardId', label: '#️⃣ Card ID', group: 'Flashcard' },
   { key: 'audioIcon', label: '🔊 Audio Icon', group: 'Flashcard' },
@@ -312,6 +317,30 @@ const LS_SAVED_KEY = 'bb_offline_saved_v1';
 const LS_LEARNED_KEY = 'bb_offline_learned_v1';
 const LS_WEAK_KEY = 'bb_offline_weak_v1';
 const LS_PREFS_KEY = 'bb_offline_prefs_v2';
+const LS_SUPABASE_KEY_OVERRIDE = 'bb_supabase_key_override_v1';
+
+// Supabase REST API Credentials (Zero external npm packages — native fetch)
+const SUPABASE_URL = 'https://vjyaryoefjukqgnzameb.supabase.co';
+const SUPABASE_KEY = 'PASTE_YOUR_PUBLISHABLE_KEY_HERE';
+const SUPABASE_TABLE = 'user_progress';
+const SUPABASE_ROW_ID = 'jay_blackbook';
+
+type CloudSyncStatus = 'idle' | 'restoring' | 'pending' | 'syncing' | 'synced' | 'error';
+
+interface CloudProgressPayload {
+  savedIds?: number[];
+  weakIds?: number[];
+  masteredIds?: number[];
+  learnedIds?: number[];
+  prefs?: Partial<AppPrefs>;
+}
+
+interface SupabaseProgressRow {
+  id: string;
+  vocab_data?: VocabCard[] | null;
+  progress_data?: CloudProgressPayload | null;
+  updated_at?: string;
+}
 
 const CATEGORY_STYLES: Record<string, string> = {
   SYNO: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/30',
@@ -439,6 +468,79 @@ function formatClock(totalSeconds: number): string {
   const mins = Math.floor(s / 60);
   const secs = s % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+// ============================================================================
+// 2B. SUPABASE REST API HELPERS (AUTO-RESTORE & UPSERT SYNC)
+// ============================================================================
+
+function getActiveSupabaseKey(): string {
+  if (SUPABASE_KEY && SUPABASE_KEY !== 'PASTE_YOUR_PUBLISHABLE_KEY_HERE') {
+    return SUPABASE_KEY.trim();
+  }
+  try {
+    const override = localStorage.getItem(LS_SUPABASE_KEY_OVERRIDE);
+    if (override && override.trim()) return override.trim();
+  } catch {
+    // Ignore storage read errors
+  }
+  return SUPABASE_KEY;
+}
+
+function isSupabaseKeyPlaceholder(key: string): boolean {
+  return !key || key === 'PASTE_YOUR_PUBLISHABLE_KEY_HERE';
+}
+
+async function fetchSupabaseRow(apiKey: string): Promise<SupabaseProgressRow | null> {
+  const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${encodeURIComponent(
+    SUPABASE_ROW_ID
+  )}&select=*`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      apikey: apiKey,
+      Authorization: `Bearer ${apiKey}`,
+      Accept: 'application/json',
+    },
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 100)}` : ''}`);
+  }
+  const rows = (await res.json()) as SupabaseProgressRow[];
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return rows[0];
+}
+
+async function upsertSupabaseRow(
+  apiKey: string,
+  vocabData: VocabCard[],
+  progressData: {
+    savedIds: number[];
+    weakIds: number[];
+    masteredIds: number[];
+    prefs: AppPrefs;
+  }
+): Promise<void> {
+  const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      apikey: apiKey,
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates',
+    },
+    body: JSON.stringify({
+      id: SUPABASE_ROW_ID,
+      vocab_data: vocabData,
+      progress_data: progressData,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 100)}` : ''}`);
+  }
 }
 
 // ============================================================================
@@ -634,6 +736,27 @@ export default function App() {
   // --- PWA Install Prompt ---
   const [installPromptEvent, setInstallPromptEvent] = useState<any>(null);
 
+  // --- Supabase Cloud Sync State & Latest Refs ---
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>('idle');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [supabaseKeyInput, setSupabaseKeyInput] = useState<string>(() => {
+    const active = getActiveSupabaseKey();
+    return isSupabaseKeyPlaceholder(active) ? '' : active;
+  });
+  const cloudSyncTimerRef = useRef<number | null>(null);
+  const latestCardsRef = useRef<VocabCard[]>(cards);
+  const latestSavedRef = useRef<Set<number>>(savedIds);
+  const latestWeakRef = useRef<Set<number>>(weakIds);
+  const latestLearnedRef = useRef<Set<number>>(learnedIds);
+  const latestPrefsRef = useRef<AppPrefs>(prefs);
+
+  latestCardsRef.current = cards;
+  latestSavedRef.current = savedIds;
+  latestWeakRef.current = weakIds;
+  latestLearnedRef.current = learnedIds;
+  latestPrefsRef.current = prefs;
+
   // --- Customizable English-Only Quiz State ---
   const [quizSource, setQuizSource] = useState<QuizSource>('CURRENT');
   const [quizCount, setQuizCount] = useState<number>(10);
@@ -679,8 +802,9 @@ export default function App() {
     (async () => {
       if (cards.length === 0) {
         const idbCards = await idbGet<VocabCard[]>(LS_CARDS_KEY);
-        if (active && Array.isArray(idbCards) && idbCards.length > 0) {
+        if (active && latestCardsRef.current.length === 0 && Array.isArray(idbCards) && idbCards.length > 0) {
           setCards(idbCards);
+          latestCardsRef.current = idbCards;
           const idbSaved = await idbGet<number[]>(LS_SAVED_KEY);
           if (Array.isArray(idbSaved)) setSavedIds(new Set(idbSaved));
           const idbLearned = await idbGet<number[]>(LS_LEARNED_KEY);
@@ -875,9 +999,211 @@ export default function App() {
     }, 3000);
   }, []);
 
-  const updatePrefs = useCallback((patch: Partial<AppPrefs>) => {
-    setPrefs((prev) => ({ ...prev, ...patch }));
-  }, []);
+  // ============================================================================
+  // 4B. AUTOMATIC CLOUD BACKUP & AUTO-RESTORE (SUPABASE REST API)
+  // ============================================================================
+
+  const restoreFromCloud = useCallback(
+    async (isManual = false) => {
+      const apiKey = getActiveSupabaseKey();
+      if (isSupabaseKeyPlaceholder(apiKey)) {
+        if (isManual) {
+          showToast('Add your Supabase Publishable Key in code or ⚙️ Settings first.', 'error');
+        }
+        return;
+      }
+
+      setCloudStatus('restoring');
+      setCloudError(null);
+      try {
+        const row = await fetchSupabaseRow(apiKey);
+        if (!row) {
+          setCloudStatus('idle');
+          if (isManual) {
+            showToast(`No cloud backup found yet for "${SUPABASE_ROW_ID}".`, 'info');
+          }
+          return;
+        }
+
+        let restoredCardsCount = 0;
+        if (Array.isArray(row.vocab_data) && row.vocab_data.length > 0) {
+          const cleanCards: VocabCard[] = row.vocab_data
+            .filter((c) => c && typeof c === 'object' && Number.isFinite(Number(c.id)))
+            .map((c) => ({
+              id: Number(c.id),
+              category: String(c.category ?? 'SYNO').trim() || 'SYNO',
+              word: String(c.word ?? ''),
+              meaning: String(c.meaning ?? ''),
+              trick: c.trick == null ? '' : String(c.trick),
+              extra: c.extra == null ? '' : String(c.extra),
+            }));
+
+          if (cleanCards.length > 0) {
+            restoredCardsCount = cleanCards.length;
+            saveDual(LS_CARDS_KEY, cleanCards);
+            latestCardsRef.current = cleanCards;
+            setCards(cleanCards);
+          }
+        }
+
+        const pd = row.progress_data;
+        if (pd && typeof pd === 'object') {
+          if (Array.isArray(pd.savedIds)) {
+            const nextSaved = new Set<number>(pd.savedIds.map(Number).filter(Number.isFinite));
+            saveDual(LS_SAVED_KEY, Array.from(nextSaved));
+            latestSavedRef.current = nextSaved;
+            setSavedIds(nextSaved);
+          }
+          if (Array.isArray(pd.weakIds)) {
+            const nextWeak = new Set<number>(pd.weakIds.map(Number).filter(Number.isFinite));
+            saveDual(LS_WEAK_KEY, Array.from(nextWeak));
+            latestWeakRef.current = nextWeak;
+            setWeakIds(nextWeak);
+          }
+          const masteredArr = Array.isArray(pd.masteredIds)
+            ? pd.masteredIds
+            : Array.isArray(pd.learnedIds)
+            ? pd.learnedIds
+            : null;
+          if (masteredArr) {
+            const nextLearned = new Set<number>(masteredArr.map(Number).filter(Number.isFinite));
+            saveDual(LS_LEARNED_KEY, Array.from(nextLearned));
+            latestLearnedRef.current = nextLearned;
+            setLearnedIds(nextLearned);
+          }
+          if (pd.prefs && typeof pd.prefs === 'object') {
+            const merged: AppPrefs = {
+              ...DEFAULT_PREFS,
+              ...pd.prefs,
+              hiddenElements: Array.isArray(pd.prefs.hiddenElements)
+                ? pd.prefs.hiddenElements
+                : DEFAULT_PREFS.hiddenElements,
+            };
+            if (!THEMES[merged.theme]) merged.theme = 'midnight';
+            if (!FONT_FAMILIES[merged.fontFamily]) merged.fontFamily = 'sans';
+            if (
+              typeof merged.fontSizePx !== 'number' ||
+              merged.fontSizePx < 14 ||
+              merged.fontSizePx > 28
+            ) {
+              merged.fontSizePx = 18;
+            }
+            saveDual(LS_PREFS_KEY, merged);
+            latestPrefsRef.current = merged;
+            setPrefs(merged);
+            if (typeof merged.lastCardIndex === 'number' && merged.lastCardIndex >= 0) {
+              setCurrentIdx(merged.lastCardIndex);
+            }
+          }
+        }
+
+        setCloudStatus('synced');
+        setLastSyncedAt(
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        );
+        if (restoredCardsCount > 0 || isManual) {
+          showToast(
+            restoredCardsCount > 0
+              ? `☁️ Auto-restored ${restoredCardsCount.toLocaleString()} cards & progress from Cloud`
+              : '☁️ Restored progress from Cloud',
+            'success'
+          );
+        }
+      } catch (err: any) {
+        const msg = err?.message || 'Cloud restore failed';
+        setCloudStatus('error');
+        setCloudError(msg);
+        if (isManual) showToast(`Cloud restore failed: ${msg}`, 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const syncToCloud = useCallback(
+    async (isManual = false) => {
+      if (cloudSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+        cloudSyncTimerRef.current = null;
+      }
+
+      const apiKey = getActiveSupabaseKey();
+      if (isSupabaseKeyPlaceholder(apiKey)) {
+        if (isManual) {
+          showToast('Add your Supabase Publishable Key in code or ⚙️ Settings first.', 'error');
+        }
+        return;
+      }
+
+      const currentCards = latestCardsRef.current;
+      if (currentCards.length === 0) {
+        if (isManual) showToast('Import vocab.json first before syncing to Cloud.', 'info');
+        return;
+      }
+
+      setCloudStatus('syncing');
+      setCloudError(null);
+      try {
+        await upsertSupabaseRow(apiKey, currentCards, {
+          savedIds: Array.from(latestSavedRef.current),
+          weakIds: Array.from(latestWeakRef.current),
+          masteredIds: Array.from(latestLearnedRef.current),
+          prefs: latestPrefsRef.current,
+        });
+        setCloudStatus('synced');
+        setLastSyncedAt(
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        );
+        if (isManual) {
+          triggerHaptic(15);
+          showToast(
+            `☁️ Cloud Synced (${currentCards.length.toLocaleString()} cards + progress)`,
+            'success'
+          );
+        }
+      } catch (err: any) {
+        const msg = err?.message || 'Cloud sync failed';
+        setCloudStatus('error');
+        setCloudError(msg);
+        if (isManual) showToast(`Cloud sync failed: ${msg}`, 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const scheduleCloudSync = useCallback(() => {
+    const apiKey = getActiveSupabaseKey();
+    if (isSupabaseKeyPlaceholder(apiKey) || latestCardsRef.current.length === 0) return;
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+    }
+    setCloudStatus('pending');
+    cloudSyncTimerRef.current = window.setTimeout(() => {
+      cloudSyncTimerRef.current = null;
+      void syncToCloud(false);
+    }, 2000);
+  }, [syncToCloud]);
+
+  // Auto-Restore from Supabase on every App Load (works even after Clear All Data or on a new phone)
+  useEffect(() => {
+    void restoreFromCloud(false);
+    return () => {
+      if (cloudSyncTimerRef.current !== null) {
+        window.clearTimeout(cloudSyncTimerRef.current);
+      }
+    };
+  }, [restoreFromCloud]);
+
+  const updatePrefs = useCallback(
+    (patch: Partial<AppPrefs>) => {
+      setPrefs((prev) => {
+        const next = { ...prev, ...patch };
+        latestPrefsRef.current = next;
+        return next;
+      });
+      scheduleCloudSync();
+    },
+    [scheduleCloudSync]
+  );
 
   // ============================================================================
   // 5. LONG-PRESS (500ms) MAIN-SCREEN ELEMENT CUSTOMIZER
@@ -940,10 +1266,13 @@ export default function App() {
         const nextHidden = exists
           ? prev.hiddenElements.filter((k) => k !== key)
           : [...prev.hiddenElements, key];
-        return { ...prev, hiddenElements: nextHidden };
+        const next = { ...prev, hiddenElements: nextHidden };
+        latestPrefsRef.current = next;
+        return next;
       });
+      scheduleCloudSync();
     },
-    []
+    [scheduleCloudSync]
   );
 
   // ============================================================================
@@ -1030,10 +1359,17 @@ export default function App() {
         saveDual(LS_LEARNED_KEY, Array.from(nextLearned));
         saveDual(LS_WEAK_KEY, Array.from(nextWeak));
 
+        latestCardsRef.current = finalCards;
+        latestSavedRef.current = nextSaved;
+        latestLearnedRef.current = nextLearned;
+        latestWeakRef.current = nextWeak;
+
         setCards(finalCards);
         setSavedIds(nextSaved);
         setLearnedIds(nextLearned);
         setWeakIds(nextWeak);
+
+        scheduleCloudSync();
 
         showToast(
           savedOk
@@ -1045,7 +1381,7 @@ export default function App() {
         showToast(`Import failed: ${err?.message || 'Invalid JSON'}`, 'error');
       }
     },
-    [cards, savedIds, learnedIds, weakIds, showToast]
+    [cards, savedIds, learnedIds, weakIds, showToast, scheduleCloudSync]
   );
 
   const handleExportVocab = useCallback(() => {
@@ -1076,27 +1412,45 @@ export default function App() {
     (updated: VocabCard) => {
       const nextCards = cards.map((c) => (c.id === updated.id ? updated : c));
       saveDual(LS_CARDS_KEY, nextCards);
+      latestCardsRef.current = nextCards;
       setCards(nextCards);
       setEditingCard(null);
       triggerHaptic(15);
+      scheduleCloudSync();
       showToast(`Saved edits to Card #${updated.id}`, 'success');
     },
-    [cards, showToast]
+    [cards, showToast, scheduleCloudSync]
   );
 
   const handleResetProgressOnly = useCallback(() => {
     saveDual(LS_SAVED_KEY, []);
     saveDual(LS_LEARNED_KEY, []);
     saveDual(LS_WEAK_KEY, []);
-    setSavedIds(new Set());
-    setLearnedIds(new Set());
-    setWeakIds(new Set());
+    const emptySaved = new Set<number>();
+    const emptyLearned = new Set<number>();
+    const emptyWeak = new Set<number>();
+    latestSavedRef.current = emptySaved;
+    latestLearnedRef.current = emptyLearned;
+    latestWeakRef.current = emptyWeak;
+    setSavedIds(emptySaved);
+    setLearnedIds(emptyLearned);
+    setWeakIds(emptyWeak);
     setShowResetProgressConfirm(false);
     triggerHaptic(20);
+    scheduleCloudSync();
     showToast('Progress reset (vocab.json cards preserved).', 'info');
-  }, [showToast]);
+  }, [showToast, scheduleCloudSync]);
 
   const handleClearAllData = useCallback(() => {
+    // Cancel any pending cloud sync and keep cloud backup intact on local clear
+    if (cloudSyncTimerRef.current !== null) {
+      window.clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
+    latestCardsRef.current = [];
+    latestSavedRef.current = new Set();
+    latestLearnedRef.current = new Set();
+    latestWeakRef.current = new Set();
     try {
       localStorage.removeItem(LS_CARDS_KEY);
       localStorage.removeItem(LS_SAVED_KEY);
@@ -1115,16 +1469,17 @@ export default function App() {
     setIdRangeFrom('');
     setIdRangeTo('');
     setIsShuffled(false);
-    updatePrefs({
+    setPrefs((prev) => ({
+      ...prev,
       activeFolder: 'ALL',
       activeSet: 0,
       statusFilter: 'ALL',
       lastCardIndex: 0,
       lastCardId: null,
-    });
+    }));
     setShowClearConfirm(false);
-    showToast('All local data cleared.', 'info');
-  }, [updatePrefs, showToast]);
+    showToast('Local browser data cleared (Cloud backup untouched).', 'info');
+  }, [showToast]);
 
   // ============================================================================
   // 8. FOLDERS, POWER FILTERS, ID RANGE & 50-CARD MICRO-SETS (<5ms MEMOIZED)
@@ -1328,14 +1683,16 @@ export default function App() {
         const adding = !next.has(cardId);
         if (adding) next.add(cardId);
         else next.delete(cardId);
+        latestSavedRef.current = next;
         saveDual(LS_SAVED_KEY, Array.from(next));
         if (!silent) {
           showToast(adding ? 'Saved to 🔖 Saved Folder' : 'Removed from 🔖 Saved Folder', 'info');
         }
         return next;
       });
+      scheduleCloudSync();
     },
-    [showToast]
+    [showToast, scheduleCloudSync]
   );
 
   const toggleWeak = useCallback(
@@ -1348,6 +1705,7 @@ export default function App() {
         adding = !next.has(cardId);
         if (adding) next.add(cardId);
         else next.delete(cardId);
+        latestWeakRef.current = next;
         saveDual(LS_WEAK_KEY, Array.from(next));
         return next;
       });
@@ -1357,6 +1715,7 @@ export default function App() {
           if (!prev.has(cardId)) return prev;
           const next = new Set(prev);
           next.delete(cardId);
+          latestLearnedRef.current = next;
           saveDual(LS_LEARNED_KEY, Array.from(next));
           return next;
         });
@@ -1364,8 +1723,9 @@ export default function App() {
       if (!silent) {
         showToast(adding ? 'Marked 🔴 Weak / Hard' : 'Removed from 🔴 Weak', 'info');
       }
+      scheduleCloudSync();
     },
-    [showToast]
+    [showToast, scheduleCloudSync]
   );
 
   const toggleMastered = useCallback(
@@ -1378,6 +1738,7 @@ export default function App() {
         adding = !next.has(cardId);
         if (adding) next.add(cardId);
         else next.delete(cardId);
+        latestLearnedRef.current = next;
         saveDual(LS_LEARNED_KEY, Array.from(next));
         return next;
       });
@@ -1386,6 +1747,7 @@ export default function App() {
           if (!prev.has(cardId)) return prev;
           const next = new Set(prev);
           next.delete(cardId);
+          latestWeakRef.current = next;
           saveDual(LS_WEAK_KEY, Array.from(next));
           return next;
         });
@@ -1393,8 +1755,9 @@ export default function App() {
       if (!silent) {
         showToast(adding ? 'Marked 🟢 Mastered' : 'Removed Mastered tag', 'success');
       }
+      scheduleCloudSync();
     },
-    [showToast]
+    [showToast, scheduleCloudSync]
   );
 
   const saveMultipleToFolder = useCallback(
@@ -1405,6 +1768,7 @@ export default function App() {
         setSavedIds((prev) => {
           const next = new Set(prev);
           for (const id of ids) next.add(id);
+          latestSavedRef.current = next;
           saveDual(LS_SAVED_KEY, Array.from(next));
           return next;
         });
@@ -1416,12 +1780,14 @@ export default function App() {
         setWeakIds((prev) => {
           const next = new Set(prev);
           for (const id of ids) next.add(id);
+          latestWeakRef.current = next;
           saveDual(LS_WEAK_KEY, Array.from(next));
           return next;
         });
         setLearnedIds((prev) => {
           const next = new Set(prev);
           for (const id of ids) next.delete(id);
+          latestLearnedRef.current = next;
           saveDual(LS_LEARNED_KEY, Array.from(next));
           return next;
         });
@@ -1430,8 +1796,9 @@ export default function App() {
           'info'
         );
       }
+      scheduleCloudSync();
     },
-    [showToast]
+    [showToast, scheduleCloudSync]
   );
 
   const jumpToCardById = useCallback(
@@ -2039,30 +2406,34 @@ export default function App() {
                       setShowFolderMenu(false);
                       setShowImportMenu(false);
                     }}
-                    title="Study Session Timer — Tap to Pause/Reset · Hold to Hide"
+                    title="Study Timer · Tap Pause/Reset · Hold to Hide"
                     className={`bb-mono text-[11px] sm:text-xs font-bold px-2 py-1 rounded-lg flex items-center gap-1 active:scale-95 transition-transform cursor-pointer ${
-                      timerPaused
-                        ? 'bg-amber-500/20 text-amber-400 border border-amber-500/35'
-                        : theme.subtleBg
+                      timerPaused ? 'bg-amber-500/20 text-amber-400' : theme.subtleBg
                     }`}
                   >
                     <span>⏱️</span>
                     <span>{formatClock(sessionSeconds)}</span>
+                    {timerPaused && <span className="text-[9px] opacity-80">⏸</span>}
                   </button>
 
                   {showTimerMenu && (
                     <>
-                      <div className="fixed inset-0 z-30" onClick={() => setShowTimerMenu(false)} />
                       <div
-                        className={`absolute left-1/2 -translate-x-1/2 top-9 z-40 w-40 rounded-2xl p-1.5 shadow-2xl space-y-1 ${theme.drawer}`}
+                        className="fixed inset-0 z-30"
+                        onClick={() => setShowTimerMenu(false)}
+                      />
+                      <div
+                        className={`absolute left-1/2 -translate-x-1/2 top-9 z-40 w-40 rounded-2xl p-1.5 shadow-2xl ${theme.drawer}`}
                       >
                         <button
                           onClick={() => {
-                            triggerHaptic(15);
+                            triggerHaptic(12);
                             setTimerPaused((p) => !p);
                             setShowTimerMenu(false);
                           }}
-                          className={`w-full px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer ${theme.subtleBg}`}
+                          className={`w-full px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer ${
+                            isDark ? 'hover:bg-white/[0.06]' : 'hover:bg-black/[0.05]'
+                          }`}
                         >
                           {timerPaused ? (
                             <>
@@ -2078,14 +2449,17 @@ export default function App() {
                         </button>
                         <button
                           onClick={() => {
-                            triggerHaptic(15);
+                            triggerHaptic(12);
                             setSessionSeconds(0);
                             setTimerPaused(false);
                             setShowTimerMenu(false);
+                            showToast('Study timer reset to 00:00', 'info');
                           }}
-                          className={`w-full px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer ${theme.subtleBg}`}
+                          className={`w-full px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer ${
+                            isDark ? 'hover:bg-white/[0.06]' : 'hover:bg-black/[0.05]'
+                          }`}
                         >
-                          <RotateCcw className="w-3.5 h-3.5 text-red-400" />
+                          <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
                           Reset 00:00
                         </button>
                       </div>
@@ -2096,8 +2470,69 @@ export default function App() {
             </div>
           )}
 
-          {/* Right: Zen (⛶) + Filter (🎛️) + Import/Export (📥) + Settings (⚙️) */}
+          {/* Right: Cloud Sync (☁️) + Zen (⛶) + Filter (🎛️) + Import/Export (📥) + Settings (⚙️) */}
           <div className="flex items-center gap-0.5 shrink-0 relative">
+            {isVisible('cloudSync') && (
+              <button
+                {...makeLongPressProps('cloudSync', '☁️ Cloud Sync Badge')}
+                onClick={() => {
+                  if (cards.length > 0) void syncToCloud(true);
+                  else void restoreFromCloud(true);
+                }}
+                title={
+                  cloudStatus === 'syncing'
+                    ? 'Syncing to Supabase Cloud...'
+                    : cloudStatus === 'restoring'
+                    ? 'Restoring from Supabase Cloud...'
+                    : cloudStatus === 'pending'
+                    ? 'Auto-sync scheduled (tap to sync now) · Hold to Hide'
+                    : cloudStatus === 'synced'
+                    ? `Cloud Synced${lastSyncedAt ? ` at ${lastSyncedAt}` : ''} (tap to sync now) · Hold to Hide`
+                    : cloudStatus === 'error'
+                    ? `Cloud Sync Error: ${cloudError || 'Tap to retry'} · Hold to Hide`
+                    : '☁️ Cloud Sync (tap to sync) · Hold to Hide'
+                }
+                aria-label="Cloud Sync"
+                className={`relative px-1.5 sm:px-2 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 active:scale-95 transition-all cursor-pointer ${
+                  cloudStatus === 'error'
+                    ? 'text-red-400 bg-red-500/10'
+                    : cloudStatus === 'synced'
+                    ? 'text-emerald-400 hover:bg-emerald-500/10'
+                    : cloudStatus === 'syncing' ||
+                      cloudStatus === 'restoring' ||
+                      cloudStatus === 'pending'
+                    ? 'text-amber-400 bg-amber-500/10'
+                    : isDark
+                    ? 'hover:bg-white/[0.08] text-slate-300'
+                    : 'hover:bg-black/[0.06] text-slate-700'
+                }`}
+              >
+                {cloudStatus === 'syncing' || cloudStatus === 'restoring' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : cloudStatus === 'error' ? (
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="hidden sm:inline">
+                  {cloudStatus === 'syncing'
+                    ? 'Syncing'
+                    : cloudStatus === 'restoring'
+                    ? 'Restoring'
+                    : cloudStatus === 'pending'
+                    ? 'Sync...'
+                    : cloudStatus === 'synced'
+                    ? 'Synced'
+                    : cloudStatus === 'error'
+                    ? 'Retry'
+                    : 'Sync'}
+                </span>
+                {cloudStatus === 'pending' && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                )}
+              </button>
+            )}
+
             {cards.length > 0 && isVisible('zenButton') && (
               <button
                 {...makeLongPressProps('zenButton', '⛶ Zen Button')}
@@ -2777,6 +3212,102 @@ export default function App() {
               >
                 <X className="w-4 h-4" />
               </button>
+            </div>
+
+            {/* ☁️ Automatic Cloud Backup & Auto-Restore (Supabase) */}
+            <div className={`p-3.5 rounded-2xl border space-y-2.5 ${theme.extraBox}`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold">
+                  <Cloud className="w-4 h-4 text-amber-400" />
+                  <span>☁️ Cloud Sync (Supabase)</span>
+                </div>
+                <span
+                  className={`bb-mono text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    cloudStatus === 'synced'
+                      ? 'bg-emerald-500/15 text-emerald-400'
+                      : cloudStatus === 'error'
+                      ? 'bg-red-500/15 text-red-400'
+                      : cloudStatus === 'syncing' ||
+                        cloudStatus === 'restoring' ||
+                        cloudStatus === 'pending'
+                      ? 'bg-amber-500/15 text-amber-400'
+                      : theme.subtleBg
+                  }`}
+                >
+                  {cloudStatus === 'syncing'
+                    ? 'Syncing…'
+                    : cloudStatus === 'restoring'
+                    ? 'Restoring…'
+                    : cloudStatus === 'pending'
+                    ? 'Auto-sync in 2s'
+                    : cloudStatus === 'synced'
+                    ? `Synced${lastSyncedAt ? ` ${lastSyncedAt}` : ''}`
+                    : cloudStatus === 'error'
+                    ? 'Sync Error'
+                    : isSupabaseKeyPlaceholder(getActiveSupabaseKey())
+                    ? 'Key Needed'
+                    : 'Ready'}
+                </span>
+              </div>
+
+              <div className={`text-[11px] leading-relaxed ${theme.muted}`}>
+                Auto-restores on app load and auto-backs up row{' '}
+                <code className="bb-mono text-amber-400">{SUPABASE_ROW_ID}</code> 2s after any
+                import or Save/Weak/Mastered change.
+              </div>
+
+              {SUPABASE_KEY === 'PASTE_YOUR_PUBLISHABLE_KEY_HERE' && (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="password"
+                    value={supabaseKeyInput}
+                    onChange={(e) => setSupabaseKeyInput(e.target.value)}
+                    placeholder="Paste Supabase Publishable Key..."
+                    className={`flex-1 min-w-0 px-2.5 py-1.5 rounded-xl text-xs bb-mono border outline-none ${theme.input}`}
+                  />
+                  <button
+                    onClick={() => {
+                      const trimmed = supabaseKeyInput.trim();
+                      try {
+                        if (trimmed) localStorage.setItem(LS_SUPABASE_KEY_OVERRIDE, trimmed);
+                        else localStorage.removeItem(LS_SUPABASE_KEY_OVERRIDE);
+                      } catch {}
+                      if (trimmed) {
+                        showToast('Supabase key saved! Running cloud restore...', 'success');
+                        void restoreFromCloud(true);
+                      } else {
+                        showToast('Supabase key cleared.', 'info');
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-amber-500 text-black text-xs font-bold shrink-0 cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </div>
+              )}
+
+              {cloudError && (
+                <div className="text-[11px] text-red-400 break-words">⚠️ {cloudError}</div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2 pt-0.5">
+                <button
+                  onClick={() => void syncToCloud(true)}
+                  disabled={cloudStatus === 'syncing' || cloudStatus === 'restoring'}
+                  className="py-2 rounded-xl bg-amber-500 text-black font-bold text-xs flex items-center justify-center gap-1.5 active:scale-95 disabled:opacity-50 cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  ☁️ Cloud Sync
+                </button>
+                <button
+                  onClick={() => void restoreFromCloud(true)}
+                  disabled={cloudStatus === 'syncing' || cloudStatus === 'restoring'}
+                  className={`py-2 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 active:scale-95 disabled:opacity-50 cursor-pointer ${theme.subtleBg}`}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Restore Cloud
+                </button>
+              </div>
             </div>
 
             {/* 6 Color Themes */}
